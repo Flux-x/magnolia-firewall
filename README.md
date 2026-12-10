@@ -105,8 +105,8 @@ sudo apt install -y build-essential nftables clang llvm libbpf-dev bpftool \
 ### 2. Build & Install Daemon
 
 ```bash
-git clone https://github.com/Flux-x/femboi-firewall.git
-cd femboi-firewall
+git clone https://github.com/Flux-x/magnolia-firewall.git
+cd magnolia-firewall
 
 chmod +x derle.sh
 ./derle.sh

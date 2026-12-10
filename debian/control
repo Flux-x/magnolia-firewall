@@ -14,7 +14,7 @@ Build-Depends:
  libnetfilter-queue-dev,
  libnetfilter-conntrack-dev
 Standards-Version: 4.6.2
-Homepage: https://github.com/Flux-x/femboi-firewall
+Homepage: https://github.com/Flux-x/magnolia-firewall
 Rules-Requires-Root: binary-targets
 
 Package: femboi-firewall

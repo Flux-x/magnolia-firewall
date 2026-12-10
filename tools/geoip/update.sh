@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Femboi Firewall — GeoIP dataset updater.
+# Magnolia Firewall — GeoIP dataset updater.
 #
 # Downloads the compact `geoip.dat`, verifies its integrity, and atomically
 # installs it. Integrity is MANDATORY: the `.sha256` sidecar must be present and

@@ -1,5 +1,5 @@
 #pragma once
-// Femboi Firewall XDP map interface
+// Magnolia Firewall XDP map interface
 
 #include <linux/bpf.h>
 #include <fcntl.h>
@@ -169,6 +169,7 @@ struct XdpMaps {
 
     // Open pinned BPF maps from directory
     bool Open(const std::string& dir, std::string* err) {
+        Close();
         pin_dir = dir;
         struct {
             const char* name;

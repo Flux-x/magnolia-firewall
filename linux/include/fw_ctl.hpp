@@ -1,5 +1,5 @@
 #pragma once
-// Femboi Firewall daemon control socket.
+// Magnolia Firewall daemon control socket.
 //
 // A Unix-domain socket at /run/femboi/ctl.sock that exposes status, stats, ban,
 // unban and config-set to local clients (CLI and GUI). The daemon is the ONLY
@@ -9,7 +9,7 @@
 // Authorization: every connection is checked with SO_PEERCRED (unspoofable).
 // A peer is allowed if it is uid 0, the daemon's own uid, or belongs to the
 // `femboi` group — as its primary gid or via any supplementary group (read from
-// /proc/<pid>/status). There is no TCP listener.
+// the socket peer credentials via SO_PEERGROUPS). There is no TCP listener.
 //
 // Every accepted request is audit-logged, and both a global and a per-uid token
 // bucket bound the request rate so a runaway or hostile local client cannot

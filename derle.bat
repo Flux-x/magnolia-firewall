@@ -1,5 +1,5 @@
 @echo off
-REM Femboi Firewall Windows cross-compilation script
+REM Magnolia Firewall Windows cross-compilation script
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
@@ -50,7 +50,7 @@ if "%ARCH%"=="aarch64" (
 )
 
 echo ==========================================
-echo  Femboi Firewall — Linux cross build
+echo  Magnolia Firewall — Linux cross build
 echo  target: %ZIG_TARGET%
 echo ==========================================
 echo.

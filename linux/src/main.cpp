@@ -1,4 +1,4 @@
-// Femboi Firewall daemon and CLI
+// Magnolia Firewall daemon and CLI
 #include "fw.hpp"
 #include "fw_portable.hpp"
 #include "fw_ctl.hpp"
@@ -158,7 +158,7 @@ BuildGeoBlockRanges(const GeoDb& db, const std::map<std::string, CountryRule>& r
 // Print command-line usage information
 void Usage() {
     std::cout <<
-        "Femboi Firewall — Linux DDoS mitigation engine\n"
+        "Magnolia Firewall — Linux DDoS mitigation engine\n"
         "\n"
         "Usage: femboi-firewall <command> [options]\n"
         "\n"
@@ -188,7 +188,7 @@ void Usage() {
 // Diagnose system configuration and prerequisites
 int CmdDoctor() {
     int problems = 0;
-    std::cout << "Femboi Firewall doctor\n-----------------------\n";
+    std::cout << "Magnolia Firewall doctor\n-----------------------\n";
 
     if (Nft::Available()) {
         std::string out, err;
@@ -381,6 +381,11 @@ struct EngineState {
     // need the config take their own copy of this shared_ptr, so a reload can
     // never free the object while they are reading it.
     std::shared_ptr<const Config> cfg;
+    std::shared_ptr<const Config> ConfigSnapshot() const { return std::atomic_load(&cfg); }
+    void PublishConfig(std::shared_ptr<const Config> next) { std::atomic_store(&cfg, std::move(next)); }
+    std::mutex policy_mu;
+    std::atomic<bool> dpi_ready{false};
+    std::atomic<bool> last_reload_ok{true};
     GeoDb geo;
     AsnFilter asn;
     BanTable bans;
@@ -516,7 +521,7 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
     // -------------------------------------------------------------------------
     h.status = [&st]() {
         // Read active configuration snapshot safely.
-        auto cfg = st.cfg;
+        auto cfg = st.ConfigSnapshot();
         std::ostringstream s;
         s << "{\"ok\":true"
           << ",\"engine\":\"" << (st.running.load() ? "running" : "stopped") << "\""
@@ -524,6 +529,8 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
           << ",\"active_bans\":" << st.bans.size()
           << ",\"xdp_enabled\":" << ((cfg && cfg->xdp_enabled) ? "true" : "false")
           << ",\"dpi_enabled\":" << ((cfg && cfg->dpi_enabled) ? "true" : "false")
+          << ",\"dpi_ready\":" << (st.dpi_ready.load() ? "true" : "false")
+          << ",\"last_reload_ok\":" << (st.last_reload_ok.load() ? "true" : "false")
           << ",\"ipv6_enabled\":" << ((cfg && cfg->ipv6_enabled) ? "true" : "false")
           << ",\"machine\":\"" << EscapeJson(MachineName()) << "\""
           << ",\"hwid\":\"" << EscapeJson(MachineHwid()) << "\""
@@ -539,9 +546,10 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
         memset(&xs, 0, sizeof(xs));
         bool have_xdp = false;
         // Query XDP map counters if the kernel BPF datapath is active.
-        if (st.cfg && st.cfg->xdp_enabled) {
+        auto cfg = st.ConfigSnapshot();
+        if (cfg && cfg->xdp_enabled) {
             XdpMaps m;
-            if (m.Open(st.cfg->xdp_pin_dir, nullptr)) have_xdp = m.ReadStats(&xs);
+            if (m.Open(cfg->xdp_pin_dir, nullptr)) have_xdp = m.ReadStats(&xs);
         }
         std::ostringstream s;
         s << "{\"ok\":true"
@@ -601,19 +609,20 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
         // Refuse to ban critical networking targets (localhost, multicast).
         if (is_local_or_loopback_ipv4(nip) || (ntohl(nip) & 0xF0000000u) == 0xE0000000u)
             return CtlErr("refusing to ban local/loopback/multicast address");
-        // Resolve effective time-to-live.
-        const uint32_t eff = ttl > 0 ? (uint32_t)ttl
-                                     : (st.cfg ? st.cfg->ban_seconds : 3600);
-        // Persist ban in daemon state table.
-        st.bans.Add(nip, 0, reason, (int64_t)eff, 1, true);
-        // Synchronize with kernel nftables ban set.
+        std::lock_guard<std::mutex> policy_lock(st.policy_mu);
+        const auto cfg = st.ConfigSnapshot();
+        if (!cfg || !cfg->enabled) return CtlErr("firewall disabled");
+        if (ttl > static_cast<long long>(UINT32_MAX)) return CtlErr("ttl out of range");
+        const uint32_t eff = ttl > 0 ? std::max<uint32_t>(60, static_cast<uint32_t>(ttl))
+                                     : (ttl < 0 ? cfg->ban_seconds : 0);
         Nft nft;
-        std::string e;
-        nft.AddBan(nip, eff, &e);
-        // Synchronize with kernel XDP blacklist BPF map if running.
-        if (st.cfg && st.cfg->xdp_enabled) {
+        std::string err;
+        if (!nft.AddBan(nip, eff, &err)) return CtlErr("nftables ban failed: " + err);
+        st.bans.Add(nip, 0, reason, static_cast<int64_t>(eff), 1, true);
+        if (cfg->xdp_enabled) {
             XdpMaps m;
-            if (m.Open(st.cfg->xdp_pin_dir, nullptr)) m.BlockIp(nip, eff, FW_BAN_MANUAL);
+            if (!m.Open(cfg->xdp_pin_dir, &err) || !m.BlockIp(nip, eff, FW_BAN_MANUAL, &err))
+                return CtlErr("nftables ban applied; XDP update failed: " + err);
         }
         std::ostringstream s;
         s << "{\"ok\":true,\"ip\":\"" << EscapeJson(ip) << "\",\"ttl\":" << eff << "}";
@@ -626,17 +635,17 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
     h.unban = [&st](const std::string& ip) -> std::string {
         uint32_t nip = 0;
         if (!ParseIp(ip, &nip)) return CtlErr("invalid IPv4 address");
-        // Erase from userspace memory table.
-        st.bans.Remove(nip);
-        // Erase from kernel nftables set.
+        std::lock_guard<std::mutex> policy_lock(st.policy_mu);
+        const auto cfg = st.ConfigSnapshot();
         Nft nft;
-        std::string e;
-        nft.DelBan(nip, &e);
-        // Erase from kernel XDP blacklist map.
-        if (st.cfg) {
+        std::string err;
+        if (!nft.DelBan(nip, &err)) return CtlErr("nftables unban failed: " + err);
+        if (cfg && cfg->xdp_enabled) {
             XdpMaps m;
-            if (m.Open(st.cfg->xdp_pin_dir, nullptr)) m.UnblockIp(nip, nullptr);
+            if (!m.Open(cfg->xdp_pin_dir, &err) || !m.UnblockIp(nip, &err))
+                return CtlErr("nftables unban applied; XDP update failed: " + err);
         }
+        st.bans.Remove(nip);
         return std::string("{\"ok\":true,\"ip\":\"") + EscapeJson(ip) + "\"}";
     };
 
@@ -644,8 +653,12 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
     // 6. Set Handler: Mutates a configuration parameter and notifies the daemon
     // -------------------------------------------------------------------------
     h.set = [&st, config_path](const std::string& key, const std::string& value) -> std::string {
-        if (!st.cfg) return CtlErr("no active config");
-        Config copy = *st.cfg;
+        std::lock_guard<std::mutex> policy_lock(st.policy_mu);
+        auto active = st.ConfigSnapshot();
+        if (!active) return CtlErr("no active config");
+        Config copy = *active;
+        std::string load_error;
+        if (!copy.Load(config_path, &load_error)) return CtlErr("cannot read config: " + load_error);
         // Parse and validate configuration assignment.
         if (!ApplySetting(copy, key, value)) return CtlErr("unknown setting or bad value: " + key);
         std::string err;
@@ -653,7 +666,7 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
         if (!copy.Save(config_path, &err)) return CtlErr("save failed: " + err);
         // Signal the main engine loop to reload config without restarting service.
         g_reload.store(true, std::memory_order_relaxed);
-        return std::string("{\"ok\":true,\"key\":\"") + EscapeJson(key) +
+        return std::string("{\"ok\":true,\"pending_reload\":true,\"key\":\"") + EscapeJson(key) +
                "\",\"value\":\"" + EscapeJson(value) + "\"}";
     };
 
@@ -667,25 +680,21 @@ CtlHandlers BuildCtlHandlers(EngineState& st, std::string config_path) {
 // exist in XDP but not in the nft set are XDP's own auto-bans and MUST NOT be
 // deleted from here, otherwise every reload wipes live datapath bans. Explicit
 // removal happens in `unban`/`nft-flush`, which clear both tiers.
-void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
-    if (!cfg.xdp_enabled) return;
-
-    static bool warned = false;
+bool SyncXdp(const Config& cfg, const std::set<uint32_t>& bans, const Config* previous) {
     XdpMaps xdp;
     std::string err;
     if (!xdp.Open(cfg.xdp_pin_dir, &err)) {
-        if (!warned) {
-            Logf(1, "XDP enabled but unavailable: %s", err.c_str());
-            warned = true;
-        }
-        return;
+        if (cfg.xdp_enabled) Logf(1, "XDP unavailable; nftables remains active: %s", err.c_str());
+        // Missing optional XDP on boot is allowed. Losing access to maps
+        // during a transition from an active XDP config is not.
+        return !previous || !previous->xdp_enabled;
     }
 
     // Config -> fw_cfg mapping. syn/udp/icmp limits are derived from the single
     // per-IP budget (there is no separate config surface for them yet).
     struct fw_config c;
     memset(&c, 0, sizeof(c));
-    c.enabled = cfg.enabled ? 1u : 0u;
+    c.enabled = (cfg.enabled && cfg.xdp_enabled) ? 1u : 0u;
     c.pps_limit = cfg.per_ip_pps;
     c.syn_limit = cfg.per_ip_pps / 4u;
     c.udp_limit = cfg.per_ip_pps;
@@ -696,7 +705,15 @@ void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
     if (cfg.auto_ban) c.flags |= FW_FLAG_AUTO_BAN;
     // Mirror the nftables IPv6 default-deny at the datapath tier.
     if (!cfg.ipv6_enabled) c.flags |= FW_FLAG_IPV6_DENY;
-    xdp.SetConfig(c);
+    if (previous) {
+        for (const auto& old : previous->ports) {
+            if (!old.port) continue;
+            const auto used = std::any_of(cfg.ports.begin(), cfg.ports.end(),
+                [&](const auto& p) { return p.port == old.port; });
+            if (!used && (!xdp.SetPortClass(old.port, FW_PORT_UNPROTECTED) ||
+                          !xdp.SetPortLimit(old.port, 0))) return false;
+        }
+    }
 
     for (const auto& p : cfg.ports) {
         if (p.port == 0) continue;
@@ -706,7 +723,7 @@ void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
             else if (p.type == kPortWeb) cls = FW_PORT_WEB;
             else cls = FW_PORT_GAME;
         }
-        xdp.SetPortClass(p.port, cls);
+        if (!xdp.SetPortClass(p.port, cls)) return false;
     }
 
     // Per-port PPS budgets, derived from the same rule the nftables tier uses
@@ -721,7 +738,7 @@ void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
             }
             if (limit < 10) limit = 10;
         }
-        xdp.SetPortLimit(p.port, limit);
+        if (!xdp.SetPortLimit(p.port, limit)) return false;
     }
 
     std::set<uint32_t> present;
@@ -731,12 +748,14 @@ void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
     const uint32_t ttl = cfg.ban_seconds ? cfg.ban_seconds : 3600;
     for (uint32_t ip : bans) {
         if (present.count(ip)) continue;
-        if (xdp.BlockIp(ip, ttl, FW_BAN_MANUAL)) added++;
+        if (!xdp.BlockIp(ip, ttl, FW_BAN_MANUAL)) return false;
+        ++added;
     }
 
     if (added) {
         Logf(3, "xdp mirror: +%zu (nft set %zu)", added, bans.size());
     }
+    return xdp.SetConfig(c);
 }
 
 // Emit the hardening sysctls to /etc/sysctl.d/90-femboi.conf instead of
@@ -747,7 +766,7 @@ void SyncXdp(const Config& cfg, const std::set<uint32_t>& bans) {
 void WriteSysctlDropIn() {
     const char* kPath = "/etc/sysctl.d/90-femboi.conf";
     const std::string body =
-        "# Installed by femboi-firewall. Remove or edit to opt out.\n"
+        "# Installed by Magnolia Firewall. Remove or edit to opt out.\n"
         "net.ipv4.tcp_syncookies = 1\n"
         "net.ipv4.tcp_rfc1337 = 1\n"
         "net.ipv4.tcp_max_syn_backlog = 8192\n"
@@ -787,53 +806,30 @@ void EnsureSysctlDropIn() {
 }
 
 // Apply configuration and rulesets to kernel
-bool ApplyAll(EngineState& st, bool log_it) {
+bool ApplyAll(EngineState& st, const Config& cfg, const GeoDb& geo,
+              const AsnFilter& asn, const Config* previous = nullptr) {
     EnsureSysctlDropIn();
     std::string err;
     Nft nft;
-
-    if (!st.cfg) return false;
-    if (!nft.EnsureBase(*st.cfg, &err)) {
-        Logf(0, "cannot install nftables ruleset: %s", err.c_str());
+    const auto now = NowEpoch();
+    const auto durable = st.bans.Snapshot(now, BanTable::kMaxEntries);
+    const auto active = st.bans.ActiveSet(now);
+    std::map<std::string, CountryRule> geo_rules;
+    if (cfg.enabled && cfg.geo_enabled && geo.loaded()) LoadGeoRules(cfg.rules_path, geo_rules);
+    if (!nft.ApplyPolicy(cfg, durable, BuildGeoBlockRanges(geo, geo_rules),
+                         BuildGeoRateRanges(geo, geo_rules),
+                         cfg.datacenter_filter ? asn.ranges() :
+                             std::vector<std::pair<uint32_t, uint32_t>>{}, &err)) {
+        Logf(0, "cannot apply nftables policy: %s", err.c_str());
         return false;
     }
 
-    // Trusted sources must be installed before any auto-ban rule can fire.
-    if (!nft.SyncWhitelist(st.cfg->whitelist, &err)) {
-        Logf(1, "cannot sync whitelist: %s", err.c_str());
+    if (!SyncXdp(cfg, active, previous)) {
+        Logf(0, "cannot apply XDP policy");
+        return false;
     }
-
-    // Preserve kernel-side bans (CLI `ban`, previously written elements) across
-    // reloads; only add entries that userspace knows about.
-    const auto active = st.bans.ActiveSet(NowEpoch());
-    if (!nft.SyncBanSet(active, &err)) {
-        Logf(1, "cannot sync ban set: %s", err.c_str());
-    }
-
-    if (st.cfg->datacenter_filter && st.asn.range_count() > 0) {
-        nft.SetDatacenterBlocks(st.asn.ranges(), &err);
-    } else {
-        nft.SetDatacenterBlocks({}, &err);
-    }
-
-    if (st.cfg->geo_enabled && st.geo.loaded()) {
-        std::map<std::string, CountryRule> rules;
-        LoadGeoRules(st.cfg->rules_path, rules);
-        const auto ranges = BuildGeoBlockRanges(st.geo, rules);
-        nft.SetGeoBlocks(ranges, &err);
-        const auto rate_ranges = BuildGeoRateRanges(st.geo, rules);
-        nft.SetGeoRateLimits(rate_ranges, &err);
-    } else {
-        nft.SetGeoBlocks({}, &err);
-        nft.SetGeoRateLimits({}, &err);
-    }
-
-    if (log_it) {
-        Logf(2, "engine applied: %zu bans, %zu geo ranges, %zu datacenter ranges",
-             active.size(), st.geo.size(), st.asn.range_count());
-    }
-
-    SyncXdp(*st.cfg, active);
+    Logf(2, "engine applied: %zu bans, %zu geo ranges, %zu datacenter ranges",
+         active.size(), geo.size(), asn.range_count());
     return true;
 }
 
@@ -845,13 +841,13 @@ void MaintenanceThread(EngineState& st) {
         }
         if (g_stop.load()) break;
 
+        std::lock_guard<std::mutex> policy_lock(st.policy_mu);
         const int64_t now = NowEpoch();
         const size_t before = st.bans.size();
         st.bans.Sweep(now);
         if (st.bans.size() != before) {
-            std::string err;
-            Nft nft;
-            nft.SyncBanSet(st.bans.ActiveSet(now), &err);
+            // The kernel expires its elements independently; don't flush
+            // kernel-only bans when sweeping the durable userspace ledger.
             Logf(3, "swept expired bans (%zu -> %zu)", before, st.bans.size());
         }
     }
@@ -875,9 +871,10 @@ void DpiStop(DpiHandle& h) {
 }
 
 void DpiStart(DpiHandle& h, const std::shared_ptr<const Config>& cfg,
-              Counters& counters, std::atomic<uint64_t>& drops) {
+              Counters& counters, std::atomic<uint64_t>& drops, std::atomic<bool>& ready) {
     DpiStop(h);
-    if (!cfg || !cfg->dpi_enabled) return;
+    ready.store(false);
+    if (!cfg || !cfg->enabled || !cfg->dpi_enabled) return;
     if (!DpiAvailable()) {
         Logf(1, "DPI requested but unavailable (nfqueue missing or not compiled)");
         return;
@@ -885,7 +882,7 @@ void DpiStart(DpiHandle& h, const std::shared_ptr<const Config>& cfg,
     h.stop = std::make_shared<std::atomic<bool>>(false);
     const uint16_t queue = cfg->dpi_queue;
     h.thread = std::thread(RunDpiLoop, cfg, std::ref(counters), std::ref(drops),
-                           std::ref(*h.stop), queue);
+                           std::ref(*h.stop), std::ref(ready), queue);
     h.running = true;
     Logf(2, "DPI enabled on nfqueue %u", queue);
 }
@@ -907,22 +904,29 @@ void ConntrackStop(ConntrackHandle& h) {
 void ConntrackStart(ConntrackHandle& h, const std::shared_ptr<const Config>& cfg,
                     EngineState& st) {
     ConntrackStop(h);
-    if (!cfg || !cfg->auto_ban) return;
+    if (!cfg || !cfg->enabled || !cfg->auto_ban) return;
     if (!ConntrackAvailable()) return;
 
     h.stop = std::make_shared<std::atomic<bool>>(false);
     // The callback runs on the conntrack thread; it records the ban in the
     // durable store and applies it to both enforcement tiers.
     BanCallback cb = [&st](uint32_t ip, const std::string& reason) -> bool {
-        const uint32_t ttl = st.cfg ? st.cfg->ban_seconds : 3600;
-        st.bans.Add(ip, 0, reason, (int64_t)ttl, 1, false);
+        std::lock_guard<std::mutex> policy_lock(st.policy_mu);
+        auto current = st.ConfigSnapshot();
+        if (!current || !current->enabled || !current->auto_ban) return false;
+        const uint32_t ttl = current->ban_seconds;
         Nft nft;
         std::string err;
-        nft.AddBan(ip, ttl, &err);
-        if (st.cfg && st.cfg->xdp_enabled) {
+        if (!nft.AddBan(ip, ttl, &err)) {
+            Logf(1, "automatic ban failed: %s", err.c_str());
+            return false;
+        }
+        st.bans.Add(ip, 0, reason, (int64_t)ttl, 1, false);
+        if (current->xdp_enabled) {
             XdpMaps xdp;
-            if (xdp.Open(st.cfg->xdp_pin_dir, nullptr)) {
-                xdp.BlockIp(ip, ttl, FW_BAN_PPS);
+            if (!xdp.Open(current->xdp_pin_dir, &err) ||
+                !xdp.BlockIp(ip, ttl, FW_BAN_PPS, &err)) {
+                Logf(1, "automatic ban applied in nftables only: %s", err.c_str());
             }
         }
         return true;
@@ -943,31 +947,31 @@ int CmdDaemon(Config& cfg, const std::string& config_path) {
     }
 
     EngineState st;
-    st.cfg = std::make_shared<Config>(cfg);
+    st.PublishConfig(std::make_shared<Config>(cfg));
     st.asn.Init();
     // Durable ban store: userspace is the source of truth, restored on start.
     st.bans.SetStorePath(cfg.state_dir + "/bans.db");
     st.bans.Restore();
 
     std::string err;
-    if (!LoadGeoVerified(*st.cfg, st.geo, &err)) {
+    if (!LoadGeoVerified(*st.ConfigSnapshot(), st.geo, &err)) {
         Logf(1, "geoip unavailable (%s)", err.c_str());
     }
 
     InstallSignals();
 
-    if (!st.cfg->enabled) {
+    if (!st.ConfigSnapshot()->enabled) {
         // Stay resident and respond to SIGHUP so `set enabled 1` (which triggers
         // a reload) actually takes effect without a manual restart.
         Logf(1, "config disabled; waiting for reload");
         while (!g_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             if (g_reload.exchange(false)) {
-                auto fresh = std::make_shared<Config>(*st.cfg);
+                auto fresh = std::make_shared<Config>(*st.ConfigSnapshot());
                 std::string e2;
                 if (fresh->Load(config_path, &e2)) {
-                    st.cfg = fresh;
-                    if (st.cfg->enabled) {
+                    st.PublishConfig(fresh);
+                    if (st.ConfigSnapshot()->enabled) {
                         Logf(2, "enabled via reload");
                         break;
                     }
@@ -979,23 +983,23 @@ int CmdDaemon(Config& cfg, const std::string& config_path) {
         if (g_stop.load()) return 0;
     }
 
-    if (!ApplyAll(st, true)) {
+    if (!ApplyAll(st, *st.ConfigSnapshot(), st.geo, st.asn)) {
         return 1;
     }
     st.running.store(true);
 
     Logf(2, "running in standalone open-source mode");
 
-    std::cout << "Femboi Firewall running in standalone mode. hwid=" << MachineHwid()
-              << " ports=" << st.cfg->ports.size() << std::endl;
+    std::cout << "Magnolia Firewall running in standalone mode. hwid=" << MachineHwid()
+              << " ports=" << st.ConfigSnapshot()->ports.size() << std::endl;
 
     std::vector<std::thread> workers;
     workers.emplace_back(MaintenanceThread, std::ref(st));
 
     DpiHandle dpi;
-    DpiStart(dpi, st.cfg, st.counters, st.dpi_drops);
+    DpiStart(dpi, st.ConfigSnapshot(), st.counters, st.dpi_drops, st.dpi_ready);
     ConntrackHandle ct;
-    ConntrackStart(ct, st.cfg, st);
+    ConntrackStart(ct, st.ConfigSnapshot(), st);
 
     // Local admin control socket (no TCP). Runs until g_stop is set, then the
     // worker join below reaps it.
@@ -1006,24 +1010,40 @@ int CmdDaemon(Config& cfg, const std::string& config_path) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         if (g_reload.exchange(false)) {
             Logf(2, "SIGHUP received, reloading config");
-            // Build the new snapshot off to the side; only publish it once it
-            // parsed cleanly so a bad reload never disturbs the live config.
-            auto fresh = std::make_shared<Config>(*st.cfg);
+            const auto previous = st.ConfigSnapshot();
+            auto fresh = std::make_shared<Config>(*previous);
             std::string e2;
-            if (fresh->Load(config_path, &e2)) {
-                st.cfg = fresh;
-                // Fresh geo/datacenter data must be re-read on reload too.
-                LoadGeoVerified(*st.cfg, st.geo, nullptr);
-                st.asn.Init();
-                ApplyAll(st, true);
-                // Restart DPI/auto-ban against the new snapshot (old workers
-                // release their references on join), so toggling dpi_enabled or
-                // auto_ban takes effect.
-                DpiStart(dpi, st.cfg, st.counters, st.dpi_drops);
-                ConntrackStart(ct, st.cfg, st);
-            } else {
+            if (!fresh->Load(config_path, &e2)) {
+                st.last_reload_ok.store(false);
                 Logf(1, "reload failed: %s", e2.c_str());
+                continue;
             }
+            GeoDb geo;
+            AsnFilter asn;
+            asn.Init();
+            if (!LoadGeoVerified(*fresh, geo, &e2) && fresh->geo_enabled) {
+                st.last_reload_ok.store(false);
+                Logf(1, "reload retained prior policy; GeoIP unavailable: %s", e2.c_str());
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> policy_lock(st.policy_mu);
+                if (!ApplyAll(st, *fresh, geo, asn, previous.get())) {
+                    const bool restored = ApplyAll(st, *previous, st.geo, st.asn, fresh.get());
+                    st.last_reload_ok.store(false);
+                    if (!restored) st.running.store(false);
+                    Logf(restored ? 1 : 0, "reload failed; prior policy %s",
+                         restored ? "restored" : "could not be completely restored");
+                    continue;
+                }
+                st.geo = std::move(geo);
+                st.asn = std::move(asn);
+                st.PublishConfig(fresh);
+                st.last_reload_ok.store(true);
+                st.running.store(fresh->enabled);
+            }
+            DpiStart(dpi, fresh, st.counters, st.dpi_drops, st.dpi_ready);
+            ConntrackStart(ct, fresh, st);
         }
     }
 
@@ -1274,10 +1294,10 @@ int CmdAdmin(const std::string& command, const Config& cfg, const std::vector<st
 int CmdDispatch(const std::string& command, Config& cfg, const std::string& config_path, const std::vector<std::string>& rest) {
     if (command == "apply") {
         EngineState st;
-        st.cfg = std::make_shared<Config>(cfg);
+        st.PublishConfig(std::make_shared<Config>(cfg));
         st.asn.Init();
         LoadGeoVerified(cfg, st.geo, nullptr);
-        return ApplyAll(st, true) ? 0 : 1;
+        return ApplyAll(st, *st.ConfigSnapshot(), st.geo, st.asn) ? 0 : 1;
     }
     if (command == "status") {
         // Report the real enforcement state: the table is present iff a ruleset

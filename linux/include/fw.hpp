@@ -1,5 +1,5 @@
 #pragma once
-// Femboi Firewall Linux engine
+// Magnolia Firewall Linux engine
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -106,6 +106,7 @@ struct Config {
     // Optional userspace DPI
     bool dpi_enabled = false;
     uint16_t dpi_queue = 200;
+    std::vector<uint16_t> dpi_source_ports = {27015, 27016};
 
     // Optional XDP datapath
     bool xdp_enabled = false;
@@ -220,7 +221,11 @@ public:
 
     bool AddBan(uint32_t ip_nbo, uint32_t ttl_secs, std::string* err = nullptr);
     bool DelBan(uint32_t ip_nbo, std::string* err = nullptr);
-    bool SyncBanSet(const std::set<uint32_t>& ips, std::string* err = nullptr);
+    bool ApplyPolicy(const Config& cfg, const std::vector<BanEntry>& bans,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& geo_block,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& geo_rate,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& datacenter,
+                     std::string* err);
 
     // Trusted sources (addresses/CIDRs) that bypass limits and auto-ban.
     bool SyncWhitelist(const std::vector<std::string>& entries, std::string* err = nullptr);
@@ -246,7 +251,7 @@ public:
 bool DpiAvailable();
 void RunDpiLoop(std::shared_ptr<const Config> cfg, Counters& counters,
                 std::atomic<uint64_t>& drops, std::atomic<bool>& stop,
-                uint16_t queue_num);
+                std::atomic<bool>& ready, uint16_t queue_num);
 
 // --- Userspace, handshake-gated auto-ban -----------------------------------
 // Subscribes to kernel conntrack events and only escalates a source to a ban

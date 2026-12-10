@@ -1,4 +1,4 @@
-# Femboi Firewall desktop panel — Linux build
+# Magnolia Firewall desktop panel — Linux build
 #
 # ImGui is vendored under imgui/ rather than taken from the distro package: the
 # layout is a direct port of the Windows build, and a distro version bump is a

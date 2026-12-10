@@ -11,6 +11,7 @@ Build-Depends:
  libelf-dev,
  bpftool,
  pkg-config,
+ libnetfilter-queue-dev,
  libnetfilter-conntrack-dev
 Standards-Version: 4.6.2
 Homepage: https://github.com/Flux-x/femboi-firewall

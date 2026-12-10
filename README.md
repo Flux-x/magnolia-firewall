@@ -1,6 +1,11 @@
-# femboi-firewall
+# Magnolia Firewall
 
 Linux firewall for game servers (Source Engine, CS2, Rust) combining eBPF/XDP packet filtering, nftables rulesets, and an optional ImGui panel.
+
+**Upgrade compatibility:** The CLI commands are `magnolia-firewall` and
+`magnolia-firewall-xdp`. Existing installs keep the `femboi-firewall`
+Debian package and systemd service, `/etc/femboi`, `/run/femboi`, and the
+`femboifw` nftables table. This preserves current configuration and integrations.
 
 ## Filtering Layers
 
@@ -165,7 +170,7 @@ state_dir=/var/lib/femboi
 
 Validate the generated ruleset before applying it:
 ```bash
-sudo femboi-firewall ruleset | nft -c -f -
+sudo magnolia-firewall ruleset | nft -c -f -
 ```
 
 Reload ruleset without dropping active traffic:
@@ -179,10 +184,10 @@ sudo systemctl reload femboi-firewall
 
 ```bash
 # View daemon status and packet counters
-femboi-firewall --status
+magnolia-firewall status
 
 # Inspect XDP eBPF map statistics
-femboi-firewall-xdp stats
+magnolia-firewall-xdp stats
 
 # View active nftables ruleset
 sudo nft list table inet femboifw

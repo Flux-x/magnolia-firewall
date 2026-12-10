@@ -1,5 +1,5 @@
 // ===================================================================
-// Femboi Firewall — Linux desktop panel
+// Magnolia Firewall — Linux desktop panel
 //
 // Port of windows-retired/gui.cpp, layout-faithful. Same window chrome, same
 // header, same six tabs in the same order, same palette values, same widget
@@ -2664,7 +2664,7 @@ int main() {
     }
 
     if (!glfwInit()) {
-        fprintf(stderr, "femboi-firewall-gui: glfwInit failed - no graphical session?\n");
+        fprintf(stderr, "Magnolia Firewall GUI: glfwInit failed - no graphical session?\n");
         return 1;
     }
 
@@ -2672,9 +2672,9 @@ int main() {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 
-    GLFWwindow* window = glfwCreateWindow(1180, 780, "Femboi Firewall", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(1180, 780, "Magnolia Firewall", nullptr, nullptr);
     if (!window) {
-        fprintf(stderr, "femboi-firewall-gui: could not create a window\n");
+        fprintf(stderr, "Magnolia Firewall GUI: could not create a window\n");
         glfwTerminate();
         return 1;
     }
@@ -2758,7 +2758,7 @@ int main() {
 
         ImGui::PushStyleColor(ImGuiCol_Text, ColText0);
         ImGui::SetWindowFontScale(1.25f);
-        ImGui::TextUnformatted("Femboi Firewall");
+        ImGui::TextUnformatted("Magnolia Firewall");
         ImGui::SetWindowFontScale(1.f);
         ImGui::PopStyleColor();
 

@@ -1,4 +1,4 @@
-// Femboi Firewall engine
+// Magnolia Firewall engine
 #include "fw.hpp"
 #include "fw_portable.hpp"
 
@@ -62,6 +62,7 @@ uint64_t Counters::total_blocked() const {
 
 // Populate default configuration values
 void Config::ApplyDefaults() {
+    dpi_source_ports = {27015, 27016};
     ports.assign(kMaxPorts, PortSlot{});
     const uint16_t kSeedPorts[] = {27015, 27016, 80, 443, 8080};
     for (int i = 0; i < 5; ++i) {
@@ -139,6 +140,22 @@ void ParseKeyValue(Config& cfg, const std::string& key, const std::string& val) 
     else if (key == "egress_udp_pps") cfg.egress_udp_pps = (uint32_t)strtoul(val.c_str(), nullptr, 10);
     else if (key == "dpi_enabled") cfg.dpi_enabled = (val != "0" && val != "false");
     else if (key == "dpi_queue") cfg.dpi_queue = (uint16_t)strtoul(val.c_str(), nullptr, 10);
+    else if (key == "dpi_source_ports") {
+        std::vector<uint16_t> parsed;
+        std::stringstream ss(val);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            item = trim(item);
+            char* end = nullptr;
+            const unsigned long port = strtoul(item.c_str(), &end, 10);
+            if (item.empty() || *end != '\0' || port == 0 || port > 65535) {
+                Logf(1, "config: invalid dpi_source_ports entry '%s'", item.c_str());
+                return;
+            }
+            parsed.push_back((uint16_t)port);
+        }
+        cfg.dpi_source_ports = std::move(parsed);
+    }
     else if (key == "xdp_enabled") cfg.xdp_enabled = (val != "0" && val != "false");
     else if (key == "xdp_pin_dir") cfg.xdp_pin_dir = val;
     else if (key == "geoip_path") cfg.geoip_path = val;
@@ -266,7 +283,7 @@ bool Config::Save(const std::string& path, std::string* err) const {
             if (err) *err = "cannot write " + tmp;
             return false;
         }
-        out << "# Femboi Firewall configuration\n"
+        out << "# Magnolia Firewall configuration\n"
             << "# Managed by `femboi-firewall set`; hand-editing is supported.\n"
             << "# `ports=` is the compact form; `slotN=` preserves full per-port\n"
             << "# attributes (type/attack/rate/speed/proto).\n\n";
@@ -317,6 +334,12 @@ bool Config::Save(const std::string& path, std::string* err) const {
         out << "# Userspace DPI\n";
         out << "dpi_enabled=" << (dpi_enabled ? 1 : 0) << "\n";
         out << "dpi_queue=" << dpi_queue << "\n\n";
+        out << "dpi_source_ports=";
+        for (size_t i = 0; i < dpi_source_ports.size(); ++i) {
+            if (i) out << ",";
+            out << dpi_source_ports[i];
+        }
+        out << "\n\n";
 
         out << "# XDP Datapath\n";
         out << "xdp_enabled=" << (xdp_enabled ? 1 : 0) << "\n";

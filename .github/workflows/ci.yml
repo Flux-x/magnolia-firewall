@@ -66,6 +66,44 @@ jobs:
       - name: shellcheck
         run: shellcheck derle.sh
 
+  deb-package:
+    name: Debian package (debian ${{ matrix.release }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [ "12", "13" ]
+    container: debian:${{ matrix.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install packaging and build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential debhelper clang llvm libbpf-dev libelf-dev bpftool \
+            pkg-config libnetfilter-queue-dev libnetfilter-conntrack-dev
+      - name: Build and verify package contents without starting the firewall
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -r /sys/kernel/btf/vmlinux
+          dpkg-buildpackage -us -uc -b
+          package="../femboi-firewall_$(dpkg-parsechangelog --show-field Version)_$(dpkg-architecture -qDEB_HOST_ARCH).deb"
+          staged="$(mktemp -d)"
+          trap 'rm -rf -- "$staged"' EXIT
+          dpkg-deb -x "$package" "$staged"
+          test -x "$staged/usr/bin/femboi-firewall"
+          test -x "$staged/usr/bin/femboi-firewall-xdp"
+          test "$(readlink "$staged/usr/bin/magnolia-firewall")" = femboi-firewall
+          test "$(readlink "$staged/usr/bin/magnolia-firewall-xdp")" = femboi-firewall-xdp
+          test -s "$staged/usr/lib/femboi/femboi_xdp.o"
+          test -s "$staged/etc/femboi/firewall.conf"
+          unit="$(find "$staged" -type f -path '*/systemd/system/femboi-firewall.service' -print -quit)"
+          test -n "$unit"
+          grep -Fx 'ExecStart=/usr/bin/femboi-firewall daemon' "$unit"
+          grep -Fx 'ExecStartPre=-/usr/bin/femboi-firewall-xdp attach' "$unit"
+          test -z "$(grep -F '/usr/local/bin/' "$unit" || true)"
+
   gui-build:
     name: gui build
     runs-on: ubuntu-latest
@@ -77,7 +115,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential libgl1-mesa-dev libglfw3-dev libx11-dev
       - name: Build ImGui GUI
-        run: make -C linux/gui || echo "GUI target not present; skipping"
+        run: make -C linux/gui
 
   bpf-build:
     name: xdp compile + verifier load

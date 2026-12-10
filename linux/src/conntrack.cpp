@@ -1,4 +1,4 @@
-// Femboi Firewall — userspace, handshake-gated auto-ban.
+// Magnolia Firewall — userspace, handshake-gated auto-ban.
 //
 // Motivation (audit item 2): banning on a single spoofed SYN lets an attacker
 // blackhole an arbitrary victim. Here we instead observe kernel conntrack
@@ -23,6 +23,8 @@
 #include <linux/netfilter/nf_conntrack_tcp.h>
 #endif
 #include <poll.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifndef _NF_CONNTRACK_TCP_H
@@ -133,6 +135,20 @@ void RunConntrackLoop(std::shared_ptr<const Config> cfg, BanCallback on_ban,
          ctx.threshold, (long long)ctx.window_secs);
 
     const int fd = nfct_fd(h);
+    const int requested_rcvbuf = 4 * 1024 * 1024;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &requested_rcvbuf,
+                   sizeof(requested_rcvbuf)) < 0) {
+        Logf(1, "conntrack: cannot raise netlink receive buffer: %s", strerror(errno));
+    }
+    // nfct_catch() keeps reading until the socket would block. Without
+    // O_NONBLOCK it can remain inside the library forever after poll(),
+    // preventing SIGTERM/reload from joining this worker.
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        Logf(0, "conntrack: cannot make event socket nonblocking: %s", strerror(errno));
+        nfct_close(h);
+        return;
+    }
     while (!stop.load(std::memory_order_relaxed)) {
         struct pollfd pfd;
         pfd.fd = fd;
@@ -146,7 +162,15 @@ void RunConntrackLoop(std::shared_ptr<const Config> cfg, BanCallback on_ban,
         }
         if (pr == 0) continue;
         if (nfct_catch(h) < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == ENOBUFS) {
+                // Some events were lost, but the subscription remains usable.
+                // Keep processing subsequent handshakes instead of silently
+                // disabling auto-ban until the daemon is restarted.
+                Logf(1, "conntrack: event buffer overrun; continuing with new events");
+                ctx.handshakes.clear();
+                continue;
+            }
             Logf(1, "conntrack: catch failed: %s", strerror(errno));
             break;
         }

@@ -1,4 +1,4 @@
-// Femboi Firewall utility implementations
+// Magnolia Firewall utility implementations
 #include "fw.hpp"
 
 #include <arpa/inet.h>

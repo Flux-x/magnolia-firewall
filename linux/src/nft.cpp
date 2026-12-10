@@ -1,4 +1,4 @@
-// Femboi Firewall nftables enforcement
+// Magnolia Firewall nftables enforcement
 #include "fw.hpp"
 #include "fw_portable.hpp"
 #include "proc.hpp"
@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 
@@ -118,7 +119,6 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
          "    type ipv4_addr\n"
          "    flags dynamic, timeout\n"
          "    size 262144\n"
-         "    timeout 1h\n"
          "  }\n";
     s << "  set banned_ports {\n"
          "    type ipv4_addr . inet_service\n"
@@ -180,7 +180,7 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
     if (!cfg.ipv6_enabled) {
         s << "    meta nfproto ipv6 counter drop comment \"ipv6-denied\"\n";
     } else {
-        // Rate-limit first; v6 is then accepted near the end of the chain,
+        // Rate-limit first; v6 then follows the service allowlist,
         // AFTER the family-agnostic sanitisation (TCP flags, ct invalid), so
         // enabling v6 does not also disable those checks for it.
         s << "    meta nfproto ipv6 icmpv6 type echo-request meter icmp6_flood { ip6 saddr limit rate over 10/second burst 20 packets } counter drop\n"
@@ -250,6 +250,24 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
          // normal new SSH connections fall through to accept.
          "    tcp dport 22 ct state new meter ssh_brute { ip saddr limit rate over 30/minute burst 50 packets } update @banned { ip saddr timeout 1h } counter drop\n"
          "    tcp dport 22 accept\n";
+
+    // Country rate limits must run before the protected-port accept rules.
+    // Scope them to configured services so unrelated inbound traffic is not
+    // throttled. One meter shares the per-source budget across those services.
+    std::set<uint16_t> geo_limited_ports;
+    for (const auto& p : cfg.ports) {
+        if (p.enabled && p.port != 0) geo_limited_ports.insert(p.port);
+    }
+    if (!geo_limited_ports.empty()) {
+        s << "    ip saddr @geo_ratelimit meta l4proto { tcp, udp } th dport { ";
+        bool first = true;
+        for (uint16_t port : geo_limited_ports) {
+            if (!first) s << ", ";
+            s << port;
+            first = false;
+        }
+        s << " } meter m_geo_rl { ip saddr limit rate over 150/second burst 300 packets } counter drop comment \"geo_rate_drop\"\n";
+    }
 
     // Protected game UDP ports
     std::string game_udp_ports;
@@ -322,11 +340,14 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
         }
 
         if (cfg.dpi_enabled) {
-            if (p.proto == kProtoUdp || p.proto == kProtoBoth) {
+            if (p.type == kPortGame &&
+                std::find(cfg.dpi_source_ports.begin(), cfg.dpi_source_ports.end(), p.port) !=
+                    cfg.dpi_source_ports.end() &&
+                (p.proto == kProtoUdp || p.proto == kProtoBoth)) {
                 s << "    udp dport " << p.port
                   << " queue num " << cfg.dpi_queue << " bypass\n";
             }
-            if (p.proto == kProtoTcp || p.proto == kProtoBoth) {
+            if (p.type == kPortWeb && (p.proto == kProtoTcp || p.proto == kProtoBoth)) {
                 s << "    tcp dport " << p.port
                   << " queue num " << cfg.dpi_queue << " bypass\n";
             }
@@ -340,16 +361,12 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
         }
     }
 
-    // IPv6 (when enabled) is accepted here, after sanitisation and the
-    // per-source v6 meter above, but before the trailing blackhole drop.
-    if (cfg.ipv6_enabled) {
-        s << "    meta nfproto ipv6 counter accept comment \"ipv6-pass\"\n";
-    }
+    // IPv6 uses the same service allowlist as IPv4; do not accept new
+    // connections to every remaining port just because IPv6 is enabled.
 
     s << "\n"
          // Established/related traffic is accepted only after every per-flow
          // meter and the nfqueue DPI hook have had a chance to see it.
-         "    ip saddr @geo_ratelimit meter m_geo_rl { ip saddr limit rate over 150/second burst 300 packets } counter drop\n"
          "    ct state established,related counter accept comment \"traffic_passed\"\n"
          "\n"
          "    ct state new meter portscan_sweep { ip saddr limit rate over 8/second burst 12 packets } log prefix \"femboifw portscan \" update @banned { ip saddr timeout 1h } counter drop\n"
@@ -382,8 +399,7 @@ std::string Nft::BuildScript(const Config& cfg, bool include_reset) {
 // Install base firewall ruleset
 bool Nft::EnsureBase(const Config& cfg, std::string* err) {
     if (!cfg.enabled) {
-        FlushAll();
-        return true;
+        return FlushAll();
     }
 
     const std::string script = BuildScript(cfg);
@@ -421,10 +437,8 @@ bool Nft::AddBan(uint32_t ip_nbo, uint32_t ttl_secs, std::string* err) {
     std::vector<std::string> args{
         "add", "element", kFamily, kTable, "banned", "{", ip,
     };
-    if (ttl_secs > 0) {
-        args.push_back("timeout");
-        args.push_back(std::to_string(ttl_secs) + "s");
-    }
+    args.push_back("timeout");
+    args.push_back(std::to_string(ttl_secs) + "s");
     args.push_back("}");
 
     std::string out, e;
@@ -451,77 +465,13 @@ bool Nft::DelBan(uint32_t ip_nbo, std::string* err) {
     return true;
 }
 
-// Synchronize complete set of active bans.
-// Elements are added in bounded chunks with an explicit timeout so a large
-// ban table does not overflow the single-device netlink command size, and so
-// the kernel-side ban window mirrors the userspace expiry instead of an
-// arbitrary default. Per-element `timeout` is emitted alongside the address.
-bool Nft::SyncBanSet(const std::set<uint32_t>& ips, std::string* err) {
-    std::string out, e;
-    if (!Run({"flush", "set", kFamily, kTable, "banned"}, &out, &e)) {
-        if (err) *err = e;
-        Logf(1, "SyncBanSet flush failed: %s", e.c_str());
-        return false;
-    }
-
-    const size_t kChunk = 2047;
-    std::ostringstream s;
-    size_t in_chunk = 0;
-    bool open = false;
-    for (uint32_t ip : ips) {
-        const std::string text = FormatIp(ip);
-        if (text == "0.0.0.0") continue;
-        if (!open) {
-            s << "add element " << kFamily << " " << kTable << " banned { ";
-            open = true;
-            in_chunk = 0;
-        } else {
-            s << ", ";
-        }
-        s << text << " timeout 1h";
-        if (++in_chunk >= kChunk) {
-            s << " }\n";
-            open = false;
-        }
-    }
-    if (open) s << " }\n";
-
-    if (!ips.empty() || !s.str().empty()) {
-        if (!RunScript(s.str(), &out, &e)) {
-            if (err) *err = e;
-            Logf(1, "SyncBanSet failed: %s", e.c_str());
-            return false;
-        }
-    }
-    return true;
-}
-
-// Synchronize the trusted-source set. Ranges are CIDR/address strings.
-namespace {
-
-// Flush a set, tolerating a not-yet-installed table (base ruleset absent).
-bool flush_set_tolerant(const std::string& set_name, std::string* err) {
-    std::string out, e;
-    if (!Nft::Run({"flush", "set", Nft::kFamily, Nft::kTable, set_name}, &out, &e)) {
-        if (e.find("No such file") == std::string::npos &&
-            e.find("does not exist") == std::string::npos) {
-            if (err) *err = e;
-            return false;
-        }
-    }
-    return true;
-}
-
-} // namespace
-
 // Synchronize the trusted-source sets (IPv4 and IPv6). Ranges are CIDR or
 // single-address strings; each entry is filed by its family.
-bool Nft::SyncWhitelist(const std::vector<std::string>& entries, std::string* err) {
-    if (!flush_set_tolerant("whitelist", err)) return false;
-    if (!flush_set_tolerant("whitelist6", err)) return false;
-    if (entries.empty()) return true;
-
+namespace {
+void append_whitelist(std::ostream& script, const std::vector<std::string>& entries) {
     std::ostringstream v4, v6;
+    script << "flush set " << Nft::kFamily << " " << Nft::kTable << " whitelist\n"
+           << "flush set " << Nft::kFamily << " " << Nft::kTable << " whitelist6\n";
     bool f4 = true, f6 = true;
     for (const auto& raw : entries) {
         std::string text;
@@ -530,7 +480,7 @@ bool Nft::SyncWhitelist(const std::vector<std::string>& entries, std::string* er
         std::ostringstream& ss = is_v6 ? v6 : v4;
         bool& first = is_v6 ? f6 : f4;
         if (first) {
-            ss << "add element " << kFamily << " " << kTable << " "
+            ss << "add element " << Nft::kFamily << " " << Nft::kTable << " "
                << (is_v6 ? "whitelist6" : "whitelist") << " { ";
             first = false;
         } else {
@@ -539,76 +489,77 @@ bool Nft::SyncWhitelist(const std::vector<std::string>& entries, std::string* er
         ss << text;
     }
 
-    std::string out, e;
-    if (!f4) {
-        v4 << " }\n";
-        if (!RunScript(v4.str(), &out, &e)) {
-            if (err) *err = e;
-            return false;
-        }
-    }
-    if (!f6) {
-        v6 << " }\n";
-        if (!RunScript(v6.str(), &out, &e)) {
-            if (err) *err = e;
-            return false;
-        }
-    }
-    return true;
+    if (!f4) script << v4.str() << " }\n";
+    if (!f6) script << v6.str() << " }\n";
 }
 
-namespace {
+using IpRanges = std::vector<std::pair<uint32_t, uint32_t>>;
 
-// Fill a CIDR/range set in bounded chunks. Shared by the geo/dc helpers so a
-// schema or formatting change cannot drift between them.
-// `fail_closed`: when true and the flush fails for reasons other than a
-// missing set, the range load is aborted and reported rather than silently
-// leaving a partially populated (or empty) set protecting the host.
-bool fill_range_set(const std::string& set_name,
-                    const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
-                    std::string* err) {
-    std::string out, e;
-    if (!Nft::Run({"flush", "set", Nft::kFamily, Nft::kTable, set_name}, &out, &e)) {
-        if (e.find("No such file") == std::string::npos &&
-            e.find("does not exist") == std::string::npos) {
-            if (err) *err = "flush set " + set_name + ": " + e;
-            Logf(1, "%s", err ? err->c_str() : "flush failed");
-            return false;
-        }
-    }
-
-    const size_t kChunk = 2047;
-    std::ostringstream s;
-    size_t chunk = 0;
-    bool open = false;
-    for (const auto& r : ranges) {
-        if (!open) {
-            s << "add element " << Nft::kFamily << " " << Nft::kTable << " "
-              << set_name << " { ";
-            open = true;
-            chunk = 0;
+void append_ranges(std::ostream& script, const std::string& name, const IpRanges& ranges) {
+    script << "flush set " << Nft::kFamily << " " << Nft::kTable << " " << name << "\n";
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (i % 1024 == 0) {
+            script << "add element " << Nft::kFamily << " " << Nft::kTable << " " << name << " { ";
         } else {
-            s << ", ";
-            chunk++;
+            script << ", ";
         }
-        s << cidr_or_range(r.first, r.second);
-        if (chunk >= kChunk) {
-            s << " }\n";
-            open = false;
-        }
+        script << cidr_or_range(ranges[i].first, ranges[i].second);
+        if (i % 1024 == 1023 || i + 1 == ranges.size()) script << " }\n";
     }
-    if (open) s << " }\n";
+}
 
-    if (ranges.empty()) return true;
-    if (!Nft::RunScript(s.str(), &out, &e)) {
-        if (err) *err = e;
-        Logf(1, "fill set %s failed: %s", set_name.c_str(), e.c_str());
-        return false;
-    }
-    return true;
+bool fill_range_set(const std::string& name, const IpRanges& ranges, std::string* err) {
+    std::ostringstream script;
+    append_ranges(script, name, ranges);
+    std::string out;
+    return Nft::RunScript(script.str(), &out, err);
 }
 
 } // namespace
+
+bool Nft::SyncWhitelist(const std::vector<std::string>& entries, std::string* err) {
+    std::ostringstream script;
+    append_whitelist(script, entries);
+    std::string out;
+    return RunScript(script.str(), &out, err);
+}
+
+bool Nft::ApplyPolicy(const Config& cfg, const std::vector<BanEntry>& bans,
+                      const IpRanges& geo_block, const IpRanges& geo_rate,
+                      const IpRanges& datacenter, std::string* err) {
+    if (!cfg.enabled) return FlushAll();
+    std::ostringstream script;
+    // Keep timed/dynamic sets on an existing installation. Only managed
+    // chains are flushed, all inside the same kernel transaction.
+    for (const char* chain : {"prerouting", "input", "output"}) {
+        std::string probe, failure;
+        if (Run({"list", "chain", kFamily, kTable, chain}, &probe, &failure)) {
+            script << "flush chain " << kFamily << " " << kTable << " " << chain << "\n";
+        } else if (failure.find("No such file") == std::string::npos &&
+                   failure.find("does not exist") == std::string::npos) {
+            if (err) *err = failure;
+            return false;
+        }
+    }
+    script << BuildScript(cfg, false);
+    append_whitelist(script, cfg.whitelist);
+    append_ranges(script, "geo_blocked", geo_block);
+    append_ranges(script, "geo_ratelimit", geo_rate);
+    append_ranges(script, "dc_blocked", datacenter);
+    const auto now = NowEpoch();
+    size_t i = 0;
+    for (const auto& entry : bans) {
+        if (!entry.ip_nbo || (entry.expires_at && entry.expires_at <= now)) continue;
+        if (i % 1024 == 0) script << "add element " << kFamily << " " << kTable << " banned { ";
+        else script << ", ";
+        script << FormatIp(entry.ip_nbo);
+        script << " timeout " << (entry.expires_at ? entry.expires_at - now : 0) << "s";
+        if (++i % 1024 == 0) script << " }\n";
+    }
+    if (i % 1024 != 0) script << " }\n";
+    std::string out;
+    return RunScript(script.str(), &out, err);
+}
 
 // Populate geo-blocked IP ranges
 bool Nft::SetGeoBlocks(const std::vector<std::pair<uint32_t, uint32_t>>& ranges,

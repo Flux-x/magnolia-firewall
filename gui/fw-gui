@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Femboi Firewall — desktop control panel.
+"""Magnolia Firewall — desktop control panel.
 
 The Linux firewall is a headless standalone daemon with CLI and XDP controls.
 This desktop app provides an operator UI for desktop/RDP sessions.
@@ -86,7 +86,7 @@ def service_state():
 class FirewallApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Femboi Firewall")
+        self.title("Magnolia Firewall")
         self.configure(bg=BG)
         self.geometry("880x620")
         self.minsize(760, 520)
@@ -101,7 +101,7 @@ class FirewallApp(tk.Tk):
         head = tk.Frame(self, bg=BG)
         head.pack(fill="x", padx=14, pady=(12, 6))
 
-        tk.Label(head, text="Femboi Firewall", bg=BG, fg=FG,
+        tk.Label(head, text="Magnolia Firewall", bg=BG, fg=FG,
                  font=("DejaVu Sans", 16, "bold")).pack(side="left")
 
         self.status = tk.Label(head, text="checking…", bg=BG, fg=WARN,

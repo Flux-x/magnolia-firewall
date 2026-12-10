@@ -1,4 +1,4 @@
-// Femboi Firewall XDP control utility
+// Magnolia Firewall XDP control utility
 #include "xdp_maps.hpp"
 
 #include <arpa/inet.h>

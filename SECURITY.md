@@ -9,7 +9,7 @@
 
 ## Reporting a Vulnerability
 
-We take the security of **femboi-firewall** seriously. If you discover a security vulnerability or bypass technique, please report it responsibly:
+We take the security of **Magnolia Firewall** seriously. If you discover a security vulnerability or bypass technique, please report it responsibly:
 
 ### Private Vulnerability Reporting (Recommended)
 You can directly submit a confidential vulnerability advisory through GitHub:

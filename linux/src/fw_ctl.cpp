@@ -1,7 +1,8 @@
-// Femboi Firewall daemon control socket (see fw_ctl.hpp).
+// Magnolia Firewall daemon control socket (see fw_ctl.hpp).
 #include "fw_ctl.hpp"
 #include "fw.hpp"
 
+#include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -11,13 +12,13 @@
 #include <unistd.h>
 
 #include <cctype>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fstream>
 #include <map>
 #include <sstream>
 #include <vector>
@@ -75,25 +76,57 @@ bool ParseTtl(const std::string& tok, long long* out) {
     return true;
 }
 
-// Read one newline-terminated request from a connection (bounded).
-std::string ReadRequestLine(int fd) {
-    std::string buf;
-    char chunk[512];
+using IoClock = std::chrono::steady_clock;
+using Deadline = IoClock::time_point;
+constexpr auto kSocketIoTimeout = std::chrono::seconds(2);
+constexpr auto kClientReplyTimeout = std::chrono::seconds(30);
+constexpr size_t kMaxRequestBytes = 8192;
+constexpr size_t kMaxReplyBytes = 65536;
+
+bool WaitSocket(int fd, short events, Deadline by) {
     for (;;) {
-        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return {};
-        }
-        if (n == 0) break;
-        buf.append(chunk, (size_t)n);
-        if (buf.find('\n') != std::string::npos) break;
-        if (buf.size() > 8192u) break;  // bound a hostile client
+        const auto remaining = by - IoClock::now();
+        if (remaining <= IoClock::duration::zero()) return false;
+        const auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+        struct pollfd pfd{fd, events, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(ms.count()));
+        if (pr < 0 && errno == EINTR) continue;
+        // A hangup can still have pending data. Let recv report EOF.
+        return pr > 0 && (pfd.revents & (events | POLLHUP | POLLERR)) != 0;
     }
-    const size_t nl = buf.find('\n');
-    if (nl != std::string::npos) buf.resize(nl);
-    while (!buf.empty() && (buf.back() == '\r')) buf.pop_back();
-    return buf;
+}
+
+enum class LineResult { Complete, Incomplete, TooLong };
+
+LineResult ReadSocketLine(int fd, std::string& line, size_t max_bytes, Deadline by) {
+    char chunk[512];
+    while (WaitSocket(fd, POLLIN, by)) {
+        const ssize_t n = ::recv(fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) break;
+
+        const auto* nl = static_cast<const char*>(std::memchr(chunk, '\n', static_cast<size_t>(n)));
+        const size_t count = nl ? static_cast<size_t>(nl - chunk) : static_cast<size_t>(n);
+        if (count > max_bytes - line.size()) return LineResult::TooLong;
+        line.append(chunk, count);
+        if (nl) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            return LineResult::Complete;
+        }
+    }
+    return LineResult::Incomplete;
+}
+
+bool SendSocketMessage(int fd, const std::string& message, Deadline by) {
+    size_t off = 0;
+    while (off < message.size() && WaitSocket(fd, POLLOUT, by)) {
+        const ssize_t n = ::send(fd, message.data() + off, message.size() - off,
+                                 MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    return off == message.size();
 }
 
 // Monotonic clock in nanoseconds (drives the rate limiters).
@@ -103,31 +136,51 @@ uint64_t MonoNs() {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-// Read the peer's supplementary groups from /proc/<pid>/status. SO_PEERCRED
-// reports only the primary gid, so a user added with `usermod -aG femboi`
-// (a supplementary group) would otherwise be rejected.
-bool PeerHasGroup(pid_t pid, gid_t gid) {
-    std::ifstream in("/proc/" + std::to_string((long long)pid) + "/status");
-    if (!in) return false;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.rfind("Groups:", 0) != 0) continue;
-        std::istringstream ss(line.substr(7));
-        unsigned long v = 0;
-        while (ss >> v) {
-            if ((gid_t)v == gid) return true;
+bool PeerHasGroup(int fd, gid_t gid) {
+#ifdef SO_PEERGROUPS
+    // Unlike /proc/<pid>/status, the kernel supplies the groups captured at
+    // connect time; there is no separate process lookup or PID lifetime race.
+    gid_t groups[64];
+    socklen_t len = sizeof(groups);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERGROUPS, groups, &len) == 0) {
+        for (size_t i = 0; i < len / sizeof(gid_t); ++i) {
+            if (groups[i] == gid) return true;
         }
-        return false;
+    } else if (errno == ERANGE && len > sizeof(groups) && len % sizeof(gid_t) == 0 &&
+               len <= 65536 * sizeof(gid_t)) {
+        std::vector<gid_t> all(len / sizeof(gid_t));
+        if (::getsockopt(fd, SOL_SOCKET, SO_PEERGROUPS, all.data(), &len) == 0) {
+            for (size_t i = 0; i < len / sizeof(gid_t); ++i) {
+                if (all[i] == gid) return true;
+            }
+        }
     }
+#else
+    (void)fd;
+    (void)gid;
+#endif
     return false;
 }
 
-// Authorization decision for a peer, given the resolved `femboi` gid.
-bool PeerAllowed(const struct ucred& cred, gid_t femboi_gid, bool have_group) {
+// Authorization decision for a peer, given the resolved femboi group.
+bool PeerAllowed(int fd, const struct ucred& cred, gid_t femboi_gid, bool have_group) {
     if (cred.uid == 0 || cred.uid == ::geteuid()) return true;
     if (!have_group) return false;
-    if (cred.gid == femboi_gid) return true;
-    return PeerHasGroup(cred.pid, femboi_gid);
+    return cred.gid == femboi_gid || PeerHasGroup(fd, femboi_gid);
+}
+
+bool ConfigureDefaultControlDir(gid_t gid) {
+    // This is the only directory whose ownership this daemon may change.
+    const int fd = ::open("/run/femboi", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    struct stat st{};
+    const bool safe = ::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) &&
+                      st.st_uid == 0 && (st.st_mode & 0022) == 0;
+    const bool ok = safe && ::fchown(fd, static_cast<uid_t>(-1), gid) == 0 &&
+                    ::fchmod(fd, 0750) == 0;
+    ::close(fd);
+    return ok;
 }
 
 } // namespace
@@ -154,7 +207,7 @@ std::string HandleCtlLine(const std::string& line, const CtlHandlers& h) {
         if (!h.ban) return ErrJson("ban unavailable");
         std::string ip;
         std::string reason;
-        long long ttl = 0;
+        long long ttl = -1;  // omitted uses daemon default; explicit permanent is zero
         // rest = "<ip> [ttl] [reason...]"
         std::string tmp = rest;
         size_t i = 0;
@@ -210,56 +263,39 @@ std::string HandleCtlLine(const std::string& line, const CtlHandlers& h) {
 }
 
 std::string CtlClientCall(const std::string& sock_path, const std::string& request) {
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return {};
+    if (request.size() > kMaxRequestBytes || request.find_first_of("\r\n") != std::string::npos) {
+        return {};
+    }
 
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
+    struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    if (sock_path.size() >= sizeof(addr.sun_path)) {
-        ::close(fd);
-        return {};
-    }
-    // strncpy with explicit NUL: sun_path is not guaranteed terminated otherwise.
+    if (sock_path.size() >= sizeof(addr.sun_path)) return {};
     memcpy(addr.sun_path, sock_path.c_str(), sock_path.size());
-    addr.sun_path[sock_path.size()] = '\0';
 
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return {};
+    const auto deadline = IoClock::now() + kSocketIoTimeout;
     if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return {};
-    }
-
-    std::string out = request;
-    out.push_back('\n');
-    size_t off = 0;
-    while (off < out.size()) {
-        const ssize_t n = ::write(fd, out.data() + off, out.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (errno != EINPROGRESS || !WaitSocket(fd, POLLOUT, deadline) ||
+            ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0 || error != 0) {
             ::close(fd);
             return {};
         }
-        off += (size_t)n;
+    }
+
+    if (!SendSocketMessage(fd, request + "\n", deadline)) {
+        ::close(fd);
+        return {};
     }
 
     std::string resp;
-    char chunk[512];
-    for (;;) {
-        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        resp.append(chunk, (size_t)n);
-        if (resp.find('\n') != std::string::npos) break;
-        if (resp.size() > 65536u) break;
-    }
+    const auto result = ReadSocketLine(fd, resp, kMaxReplyBytes, IoClock::now() + kClientReplyTimeout);
     ::close(fd);
-
-    const size_t nl = resp.find('\n');
-    if (nl != std::string::npos) resp.resize(nl);
-    while (!resp.empty() && resp.back() == '\r') resp.pop_back();
+    if (result != LineResult::Complete) {
+        return {};
+    }
     return resp;
 }
 
@@ -295,7 +331,7 @@ void RunCtlServer(const std::string& sock_path, const CtlHandlers& handlers,
 
     ::unlink(sock_path.c_str());
 
-    const int sfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int sfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (sfd < 0) {
         Logf(0, "ctl: socket() failed: %s", strerror(errno));
         return;
@@ -328,8 +364,12 @@ void RunCtlServer(const std::string& sock_path, const CtlHandlers& handlers,
     bool have_group = false;
     if (struct group* g = ::getgrnam("femboi")) {
         femboi_gid = g->gr_gid;
-        if (::chown(sock_path.c_str(), 0, femboi_gid) != 0) {
+        if (sock_path == kCtlSockPath && !ConfigureDefaultControlDir(femboi_gid)) {
+            Logf(1, "ctl: could not safely set the group on /run/femboi; keeping root-only access");
+        } else if (::chown(sock_path.c_str(), ::geteuid(), femboi_gid) != 0) {
             Logf(3, "ctl: chown %s to gid %u failed: %s", sock_path.c_str(), static_cast<unsigned>(femboi_gid), strerror(errno));
+        } else {
+            have_group = true;
         }
     }
 
@@ -362,9 +402,9 @@ void RunCtlServer(const std::string& sock_path, const CtlHandlers& handlers,
         if (pr == 0) continue;
         if (!(pfd.revents & POLLIN)) continue;
 
-        const int cfd = ::accept4(sfd, nullptr, nullptr, SOCK_CLOEXEC);
+        const int cfd = ::accept4(sfd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (cfd < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             Logf(1, "ctl: accept failed: %s", strerror(errno));
             continue;
         }
@@ -377,44 +417,57 @@ void RunCtlServer(const std::string& sock_path, const CtlHandlers& handlers,
             ::close(cfd);
             continue;
         }
-        if (!PeerAllowed(cred, femboi_gid, have_group)) {
+        if (!PeerAllowed(cfd, cred, femboi_gid, have_group)) {
             Logf(1, "ctl: refusing request from uid %u gid %u",
                  (unsigned)cred.uid, (unsigned)cred.gid);
             const std::string deny = ErrJson("permission denied") + "\n";
-            (void)!::write(cfd, deny.data(), deny.size());
+            (void)::send(cfd, deny.data(), deny.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
             ::close(cfd);
             continue;
         }
 
         const uint64_t now = MonoNs();
-        CtlRateLimiter& rl = per_uid[cred.uid];
-        if (rl.last_ns == 0) rl.Configure(20.0, 40.0);
-        if (!global_rl.Allow(now) || !rl.Allow(now)) {
+        // Keep the UID cache bounded even on hosts that churn service accounts.
+        // Expire only idle entries; an active exhausted UID retains its bucket.
+        auto peer = per_uid.find(cred.uid);
+        if (peer == per_uid.end() && per_uid.size() >= 1024) {
+            constexpr uint64_t idle_ns = 60000000000ull;
+            for (auto it = per_uid.begin(); it != per_uid.end();) {
+                if (now > it->second.last_ns && now - it->second.last_ns >= idle_ns) {
+                    it = per_uid.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (peer == per_uid.end() && per_uid.size() < 1024) {
+            peer = per_uid.try_emplace(cred.uid).first;
+            peer->second.Configure(20.0, 40.0);
+        }
+        if (!global_rl.Allow(now) || peer == per_uid.end() || !peer->second.Allow(now)) {
             Logf(1, "ctl: rate-limited uid=%u", (unsigned)cred.uid);
             const std::string deny = ErrJson("rate limited") + "\n";
-            (void)!::write(cfd, deny.data(), deny.size());
+            (void)::send(cfd, deny.data(), deny.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
             ::close(cfd);
             continue;
         }
 
-        const std::string line = ReadRequestLine(cfd);
-        // Per-request audit log. Length is bounded so a hostile client cannot
-        // inflate the log via an oversized request line.
-        Logf(2, "ctl: uid=%u pid=%u cmd=%.200s", (unsigned)cred.uid,
-             (unsigned)cred.pid, line.c_str());
-
-        std::string resp = line.empty() ? ErrJson("empty request")
-                                        : HandleCtlLine(line, handlers);
-        resp.push_back('\n');
-        size_t off = 0;
-        while (off < resp.size()) {
-            const ssize_t n = ::write(cfd, resp.data() + off, resp.size() - off);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            off += (size_t)n;
+        std::string line;
+        const auto result = ReadSocketLine(cfd, line, kMaxRequestBytes,
+                                           IoClock::now() + kSocketIoTimeout);
+        std::string resp;
+        if (result == LineResult::Complete) {
+            // Escape controls so the audit log remains one event per line.
+            const auto audit_line = JsonEscape(line.substr(0, 200));
+            Logf(2, "ctl: uid=%u pid=%u cmd=%.200s", (unsigned)cred.uid,
+                 (unsigned)cred.pid, audit_line.c_str());
+            resp = HandleCtlLine(line, handlers);
+        } else {
+            resp = ErrJson(result == LineResult::TooLong ? "request too long"
+                                                         : "incomplete request");
         }
+        resp.push_back('\n');
+        (void)SendSocketMessage(cfd, resp, IoClock::now() + kSocketIoTimeout);
         ::close(cfd);
     }
 

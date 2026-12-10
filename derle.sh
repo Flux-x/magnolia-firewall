@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Femboi Firewall Linux build script
+# Magnolia Firewall Linux build script
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,7 +54,7 @@ if [[ "$DO_CLEAN" -eq 1 ]]; then
 fi
 
 echo "=========================================="
-echo " Femboi Firewall — Linux build"
+echo " Magnolia Firewall — Linux build"
 echo "=========================================="
 
 command -v g++ >/dev/null 2>&1 || die "g++ not found"
@@ -218,6 +218,8 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
     install -d /etc/femboi /usr/share/femboi /var/lib/femboi
     install -m 0755 "$TARGET" /usr/local/bin/femboi-firewall
     install -m 0755 "$XDP_TARGET" /usr/local/bin/femboi-firewall-xdp
+    ln -sfn femboi-firewall /usr/local/bin/magnolia-firewall
+    ln -sfn femboi-firewall-xdp /usr/local/bin/magnolia-firewall-xdp
     [[ -f geoip.dat ]] && install -m 0644 geoip.dat /usr/share/femboi/geoip.dat
     if [[ ! -f /etc/femboi/firewall.conf ]]; then
         install -m 0644 firewall.conf.example /etc/femboi/firewall.conf

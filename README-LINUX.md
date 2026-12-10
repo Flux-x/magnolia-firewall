@@ -1,4 +1,4 @@
-# Femboi Firewall — Linux DDoS Engine
+# Magnolia Firewall — Linux DDoS Engine
 
 An open-source, multi-layer DDoS mitigation engine for Linux game and web servers.
 
@@ -100,8 +100,8 @@ The BPF program compiles against the running kernel's BTF:
 sudo apt install clang llvm bpftool libbpf-dev linux-headers-$(uname -r)
 cd firewall/linux/xdp && make
 sudo make install
-sudo femboi-firewall-xdp doctor
-sudo femboi-firewall-xdp attach --iface eth0
+sudo magnolia-firewall-xdp doctor
+sudo magnolia-firewall-xdp attach --iface eth0
 ```
 
 ---
@@ -118,29 +118,34 @@ This release operates **100% standalone**:
 
 ## 5. CLI Reference
 
+The installed CLI aliases use the Magnolia name. For existing deployments the
+systemd service and Debian package are still named `femboi-firewall`; operational
+paths such as `/etc/femboi`, `/run/femboi` and the `femboifw` nftables table
+are kept for compatibility.
+
 ### nftables Engine & Daemon
 ```bash
-femboi-firewall daemon                 # Run enforcement daemon
-femboi-firewall apply                  # Install base nftables ruleset
-femboi-firewall status                 # View engine status JSON
-femboi-firewall ports                  # List protected ports
-femboi-firewall list                   # List active IP bans
-femboi-firewall ban 1.2.3.4 3600       # Ban IP for seconds (0 = permanent)
-femboi-firewall unban 1.2.3.4          # Lift ban
-femboi-firewall geo RU block           # Apply country policy
-femboi-firewall set auto_ban 1         # Update runtime setting
-femboi-firewall doctor                 # Check prerequisites
-femboi-firewall nft-flush              # Remove nftables ruleset
+magnolia-firewall daemon                 # Run enforcement daemon
+magnolia-firewall apply                  # Install base nftables ruleset
+magnolia-firewall status                 # View engine status JSON
+magnolia-firewall ports                  # List protected ports
+magnolia-firewall list                   # List active IP bans
+magnolia-firewall ban 1.2.3.4 3600       # Ban IP for seconds (0 = permanent)
+magnolia-firewall unban 1.2.3.4          # Lift ban
+magnolia-firewall geo RU block           # Apply country policy
+magnolia-firewall set auto_ban 1         # Update runtime setting
+magnolia-firewall doctor                 # Check prerequisites
+magnolia-firewall nft-flush              # Remove nftables ruleset
 ```
 
 ### XDP Datapath Controller
 ```bash
-femboi-firewall-xdp attach --iface eth0   # Load and attach BPF filter
-femboi-firewall-xdp detach --iface eth0   # Detach BPF filter
-femboi-firewall-xdp stats --watch         # Real-time PPS and drop rates
-femboi-firewall-xdp block 1.2.3.4 3600    # XDP-level driver drop
-femboi-firewall-xdp unblock 1.2.3.4       # Remove XDP block
-femboi-firewall-xdp allow 10.0.0.5        # Whitelist IP
-femboi-firewall-xdp port 27015 game       # Classify port in XDP
-femboi-firewall-xdp config --pps 1500     # Adjust rate limit thresholds
+magnolia-firewall-xdp attach --iface eth0   # Load and attach BPF filter
+magnolia-firewall-xdp detach --iface eth0   # Detach BPF filter
+magnolia-firewall-xdp stats --watch         # Real-time PPS and drop rates
+magnolia-firewall-xdp block 1.2.3.4 3600    # XDP-level driver drop
+magnolia-firewall-xdp unblock 1.2.3.4       # Remove XDP block
+magnolia-firewall-xdp allow 10.0.0.5        # Whitelist IP
+magnolia-firewall-xdp port 27015 game       # Classify port in XDP
+magnolia-firewall-xdp config --pps 1500     # Adjust rate limit thresholds
 ```

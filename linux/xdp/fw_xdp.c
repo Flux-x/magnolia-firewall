@@ -1,4 +1,4 @@
-// Femboi Firewall XDP packet filter
+// Magnolia Firewall XDP packet filter
 #include "vmlinux.h"
 
 #include <bpf/bpf_helpers.h>

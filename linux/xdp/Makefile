@@ -1,4 +1,4 @@
-# Femboi Firewall XDP build
+# Magnolia Firewall XDP build
 BPF_CLANG   ?= clang
 CXX         := g++
 ARCH        ?= $(shell uname -m | sed 's/x86_64/x86/;s/aarch64/arm64/')
@@ -64,6 +64,7 @@ $(CLI_TARGET): xdpctl.cpp xdp_maps.hpp fw_common.h ../include/fw.hpp ../src/util
 install: all
 	install -d $(INSTALL_BIN) $(INSTALL_LIB)
 	install -m 0755 $(CLI_TARGET) $(INSTALL_BIN)/femboi-firewall-xdp
+	ln -sfn femboi-firewall-xdp $(INSTALL_BIN)/magnolia-firewall-xdp
 	install -m 0644 $(OBJ_TARGET) $(INSTALL_LIB)/femboi_xdp.o
 	@echo "[+] installed"
 

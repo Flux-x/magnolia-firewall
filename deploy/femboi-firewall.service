@@ -1,5 +1,5 @@
 [Unit]
-Description=Femboi Firewall DDoS mitigation engine
+Description=Magnolia Firewall DDoS mitigation engine
 Documentation=https://github.com/Flux-x/femboi-firewall
 # Start before the network is usable so protection exists from boot.
 After=network-pre.target

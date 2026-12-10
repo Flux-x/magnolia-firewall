@@ -1,4 +1,4 @@
-# Femboi Firewall configuration
+# Magnolia Firewall configuration
 # Location: /etc/femboi/firewall.conf
 #
 # Flat key=value format. INI-style [sections] are NOT supported. Unknown keys
@@ -51,6 +51,8 @@ egress_udp_pps=4000
 # Userspace DPI packet inspection (requires a --with-dpi build).
 dpi_enabled=0
 dpi_queue=200
+# UDP Source-engine ports inspected by DPI. Other UDP ports retain XDP/nft protection.
+dpi_source_ports=27015,27016
 
 # XDP datapath integration.
 xdp_enabled=1

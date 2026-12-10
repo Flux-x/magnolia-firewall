@@ -12,15 +12,18 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern char** environ;
@@ -132,237 +135,186 @@ inline bool run_argv(const std::vector<std::string>& argv,
                      std::string* out, std::string* err,
                      const std::string& stdin_data = {},
                      int timeout_ms = 10000) {
-    // -------------------------------------------------------------------------
-    // Step 1: Input validation and binary allowlist verification
-    // -------------------------------------------------------------------------
-    if (argv.empty()) {
-        if (err) *err = "empty argv";
+    auto fail = [&](const std::string& message) {
+        if (err) *err = message;
         return false;
-    }
-
-    // Resolve binary path against approved executable names.
-    const std::string exe = proc_detail::resolve_binary(argv[0]);
-    if (exe.empty()) {
-        if (err) *err = "refusing to execute non-allowlisted binary: " + argv[0];
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 2: Create pipes for stdin, stdout, and stderr with close-on-exec
-    // -------------------------------------------------------------------------
-    int in_pipe[2] = {-1, -1};
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-
-    // Helper lambda to safely close all pipe file descriptors on error.
-    auto close_all = [&]() {
-        for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
-            if (fd >= 0) close(fd);
-        }
     };
+    if (argv.empty()) return fail("empty argv");
+    const auto exe = proc_detail::resolve_binary(argv[0]);
+    if (exe.empty()) return fail("refusing to execute non-allowlisted binary: " + argv[0]);
 
-    if (pipe2(in_pipe, O_CLOEXEC) != 0 ||
-        pipe2(out_pipe, O_CLOEXEC) != 0 ||
-        pipe2(err_pipe, O_CLOEXEC) != 0) {
-        if (err) *err = std::string("pipe2: ") + strerror(errno);
-        close_all();
-        return false;
+    struct Fds {
+        int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
+        static void close_one(int& fd) {
+            if (fd >= 0) ::close(fd);
+            fd = -1;
+        }
+        ~Fds() {
+            for (int* pair : {in, out, err}) {
+                for (int i = 0; i < 2; ++i) close_one(pair[i]);
+            }
+        }
+    } fds;
+
+    // A socketpair provides a stream to stdin while allowing the parent to
+    // use MSG_NOSIGNAL if the executable closes stdin before we finish.
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.in) != 0 ||
+        ::pipe2(fds.out, O_CLOEXEC) != 0 || ::pipe2(fds.err, O_CLOEXEC) != 0) {
+        return fail(std::string("create command streams: ") + strerror(errno));
+    }
+    for (int* pair : {fds.in, fds.out, fds.err}) {
+        for (int i = 0; i < 2; ++i) {
+            if (pair[i] > STDERR_FILENO) continue;
+            const int replacement = ::fcntl(pair[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (replacement < 0) return fail(std::string("duplicate stream fd: ") + strerror(errno));
+            Fds::close_one(pair[i]);
+            pair[i] = replacement;
+        }
+    }
+    // Only the parent endpoints are nonblocking; child tools get ordinary
+    // blocking stdin/stdout/stderr semantics.
+    for (const int fd : {fds.in[1], fds.out[0], fds.err[0]}) {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            return fail(std::string("set command stream nonblocking: ") + strerror(errno));
+        }
     }
 
-    // -------------------------------------------------------------------------
-    // Step 3: Prepare argument array pointers for posix_spawn
-    // -------------------------------------------------------------------------
     std::vector<char*> cargv;
     cargv.reserve(argv.size() + 1);
     cargv.push_back(const_cast<char*>(exe.c_str()));
     for (size_t i = 1; i < argv.size(); ++i) cargv.push_back(const_cast<char*>(argv[i].c_str()));
     cargv.push_back(nullptr);
 
-    // -------------------------------------------------------------------------
-    // Step 4: Configure standard file descriptors for the spawned child
-    // -------------------------------------------------------------------------
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    // Bind child stdin, stdout, and stderr to pipe endpoints.
-    posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
-    // Close parent endpoints in child context.
-    posix_spawn_file_actions_addclose(&actions, in_pipe[1]);
-    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
-    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+    int code = posix_spawn_file_actions_init(&actions);
+    if (code != 0) return fail(std::string("initialize command spawn: ") + strerror(code));
+    if (code == 0) code = posix_spawn_file_actions_adddup2(&actions, fds.in[0], STDIN_FILENO);
+    if (code == 0) code = posix_spawn_file_actions_adddup2(&actions, fds.out[1], STDOUT_FILENO);
+    if (code == 0) code = posix_spawn_file_actions_adddup2(&actions, fds.err[1], STDERR_FILENO);
 
-    // -------------------------------------------------------------------------
-    // Step 5: Launch the child process using posix_spawn
-    // -------------------------------------------------------------------------
     pid_t pid = 0;
-    const int rc = posix_spawn(&pid, exe.c_str(), &actions, nullptr,
-                               cargv.data(), proc_detail::minimal_env());
+    if (code == 0) code = posix_spawn(&pid, exe.c_str(), &actions, nullptr,
+                                      cargv.data(), proc_detail::minimal_env());
     posix_spawn_file_actions_destroy(&actions);
+    if (code != 0) return fail("spawn " + exe + ": " + strerror(code));
 
-    // Close endpoints used exclusively by the child process.
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-
-    if (rc != 0) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(err_pipe[0]);
-        if (err) *err = std::string("spawn ") + exe + ": " + strerror(rc);
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 6: Initialize polling deadline and event tracking buffers
-    // -------------------------------------------------------------------------
+    Fds::close_one(fds.in[0]);
+    Fds::close_one(fds.out[1]);
+    Fds::close_one(fds.err[1]);
     const uint64_t deadline = timeout_ms > 0 ? proc_detail::mono_ms() + (uint64_t)timeout_ms : 0;
-    size_t stdin_off = 0;
+    size_t off = 0;
     std::string captured, captured_err;
-    bool in_open = true, out_open = true, err_open = true;
+    int status = 0;
+    bool reaped = false;
+    bool truncated = false;
+    bool io_failed = false;
     bool timed_out = false;
 
-    // -------------------------------------------------------------------------
-    // Step 7: Event multiplexing loop (poll I/O until all descriptors close)
-    // -------------------------------------------------------------------------
-    while (out_open || err_open || in_open) {
-        // Enforce execution timeout limit.
-        if (deadline && proc_detail::mono_ms() > deadline) {
+    auto drain = [&](int& fd, std::string& data) {
+        constexpr size_t kMaxCapture = 4u * 1024 * 1024;
+        char buf[8192];
+        // Limit work per cycle, so an endlessly busy stream cannot stop us
+        // from handling the other descriptor or enforcing the deadline.
+        for (int i = 0; i < 8; ++i) {
+            const ssize_t len = ::read(fd, buf, sizeof(buf));
+            if (len > 0) {
+                const size_t size = static_cast<size_t>(len);
+                const size_t take = std::min(size, kMaxCapture - data.size());
+                data.append(buf, take);
+                if (take != size) truncated = true;
+            } else if (len == 0) {
+                Fds::close_one(fd);
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else if (errno != EINTR) {
+                io_failed = true;
+                Fds::close_one(fd);
+                break;
+            }
+        }
+    };
+
+    for (;;) {
+        if (!reaped) {
+            const pid_t result = ::waitpid(pid, &status, WNOHANG);
+            if (result == pid) reaped = true;
+            else if (result < 0 && errno != EINTR) return fail("could not wait for command");
+        }
+        if (off == stdin_data.size() || reaped) Fds::close_one(fds.in[1]);
+        if (reaped && fds.out[0] < 0 && fds.err[0] < 0) break;
+
+        const uint64_t now = proc_detail::mono_ms();
+        if (deadline && now >= deadline) {
             timed_out = true;
             break;
         }
-
-        struct pollfd pfd[3];
-        int n = 0;
-        int idx_in = -1, idx_out = -1, idx_err = -1;
-
-        // Monitor stdin if there is pending data to transmit to the child.
-        if (in_open && stdin_off < stdin_data.size()) {
-            idx_in = n;
-            pfd[n].fd = in_pipe[1];
-            pfd[n].events = POLLOUT;
-            pfd[n].revents = 0;
-            n++;
-        } else if (in_open) {
-            // Nothing left to write: close the write end so child receives EOF.
-            close(in_pipe[1]);
-            in_pipe[1] = -1;
-            in_open = false;
-            continue;
-        }
-
-        // Monitor stdout for available chunks.
-        if (out_open) {
-            idx_out = n;
-            pfd[n].fd = out_pipe[0];
-            pfd[n].events = POLLIN;
-            pfd[n].revents = 0;
-            n++;
-        }
-
-        // Monitor stderr for available error output.
-        if (err_open) {
-            idx_err = n;
-            pfd[n].fd = err_pipe[0];
-            pfd[n].events = POLLIN;
-            pfd[n].revents = 0;
-            n++;
-        }
-        if (n == 0) break;
-
-        // Wait for descriptor activity with a 250ms polling resolution.
-        const int pr = poll(pfd, (nfds_t)n, 250);
+        const int wait_ms = deadline ? static_cast<int>(std::min<uint64_t>(100, deadline - now)) : 100;
+        struct pollfd pollfds[] = {
+            {fds.in[1], POLLOUT, 0}, {fds.out[0], POLLIN, 0}, {fds.err[0], POLLIN, 0},
+        };
+        const int pr = ::poll(pollfds, 3, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            io_failed = true;
             break;
         }
         if (pr == 0) continue;
 
-        // Write chunk to child stdin when ready.
-        if (idx_in >= 0 && (pfd[idx_in].revents & POLLOUT)) {
-            const ssize_t w = write(in_pipe[1], stdin_data.data() + stdin_off,
-                                    stdin_data.size() - stdin_off);
-            if (w > 0) stdin_off += (size_t)w;
-            else if (w < 0 && errno != EINTR && errno != EAGAIN) {
-                close(in_pipe[1]);
-                in_pipe[1] = -1;
-                in_open = false;
+        if (pollfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (off != stdin_data.size()) io_failed = true;
+            Fds::close_one(fds.in[1]);
+        } else if (pollfds[0].revents & POLLOUT) {
+            const ssize_t len = ::send(fds.in[1], stdin_data.data() + off, stdin_data.size() - off,
+                                       MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (len > 0) off += static_cast<size_t>(len);
+            else if (len == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                io_failed = true;
+                Fds::close_one(fds.in[1]);
             }
         }
+        for (int i = 1; i < 3; ++i) {
+            int& fd = i == 1 ? fds.out[0] : fds.err[0];
+            if (pollfds[i].revents & POLLNVAL) {
+                io_failed = true;
+                Fds::close_one(fd);
+            } else if (pollfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                drain(fd, i == 1 ? captured : captured_err);
+            }
+        }
+    }
 
-        // Helper lambda to drain descriptor buffer up to 4 MiB capacity.
-        auto drain = [&](int fd, std::string* dst, bool* open_flag) {
-            char buf[8192];
-            for (;;) {
-                const ssize_t r = read(fd, buf, sizeof(buf));
-                if (r > 0) {
-                    if (dst->size() < 4u * 1024 * 1024) dst->append(buf, (size_t)r);
-                    continue;
-                }
-                if (r == 0) {
-                    close(fd);
-                    *open_flag = false;
-                } else if (errno != EINTR && errno != EAGAIN) {
-                    close(fd);
-                    *open_flag = false;
-                }
+    if (!reaped) {
+        Fds::close_one(fds.in[1]);
+        Fds::close_one(fds.out[0]);
+        Fds::close_one(fds.err[0]);
+        ::kill(pid, SIGTERM);
+        for (int i = 0; i < 20; ++i) {
+            const pid_t result = ::waitpid(pid, &status, WNOHANG);
+            if (result == pid || (result < 0 && errno == ECHILD)) {
+                reaped = true;
                 break;
             }
-        };
-
-        // Drain stdout when data is available.
-        if (idx_out >= 0 && (pfd[idx_out].revents & (POLLIN | POLLHUP)))
-            drain(out_pipe[0], &captured, &out_open);
-
-        // Drain stderr when data is available.
-        if (idx_err >= 0 && (pfd[idx_err].revents & (POLLIN | POLLHUP)))
-            drain(err_pipe[0], &captured_err, &err_open);
-    }
-
-    // Close remaining open descriptors.
-    if (in_pipe[1] >= 0) close(in_pipe[1]);
-    if (out_open) close(out_pipe[0]);
-    if (err_open) close(err_pipe[0]);
-
-    int status = 0;
-
-    // -------------------------------------------------------------------------
-    // Step 8: Handle timeout termination sequence if deadline was exceeded
-    // -------------------------------------------------------------------------
-    if (timed_out) {
-        // First try gentle termination with SIGTERM.
-        kill(pid, SIGTERM);
-        for (int i = 0; i < 20; ++i) {
-            pid_t r = waitpid(pid, &status, WNOHANG);
-            if (r == pid) break;
-            struct timespec ts{0, 50 * 1000 * 1000};
-            nanosleep(&ts, nullptr);
+            struct timespec pause{0, 50 * 1000 * 1000};
+            ::nanosleep(&pause, nullptr);
         }
-        // If still active, escalate to SIGKILL.
-        if (waitpid(pid, &status, WNOHANG) == 0) {
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            }
+        if (!reaped) {
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
-        if (err) *err = captured_err.empty() ? "command timed out" : captured_err;
-        return false;
     }
-
-    // Wait for normal child process exit.
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    if (timed_out) return fail("command timed out");
+    if (truncated) return fail("command output exceeds capture limit");
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && !io_failed && off == stdin_data.size()) {
+        if (out) *out = std::move(captured);
+        return true;
     }
-
-    // -------------------------------------------------------------------------
-    // Step 9: Evaluate process exit status and format results
-    // -------------------------------------------------------------------------
-    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    if (ok) {
-        if (out) *out = captured;
-    } else if (err) {
-        *err = captured_err.empty() ? (captured.empty() ? "command failed" : captured)
-                                    : captured_err;
-    }
-    return ok;
+    if (!captured_err.empty()) return fail(captured_err);
+    if (io_failed || off != stdin_data.size()) return fail("command I/O failed");
+    if (!captured.empty()) return fail(captured);
+    if (WIFEXITED(status)) return fail("command exited with status " + std::to_string(WEXITSTATUS(status)));
+    return fail("command terminated before completion");
 }
 
 } // namespace femboifw

@@ -8,7 +8,7 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
 override_dh_auto_build:
 	# Daemon + XDP CLI via the project build script.
-	bash derle.sh
+	bash derle.sh --with-dpi --with-conntrack
 	# eBPF datapath object (CO-RE, from the running kernel's BTF).
 	$(MAKE) -C linux/xdp bpf
 
@@ -17,10 +17,12 @@ override_dh_auto_install:
 	install -m 0755 bin/femboi-firewall $(CURDIR)/debian/femboi-firewall/usr/bin/
 	install -m 0755 bin/femboi-firewall-xdp $(CURDIR)/debian/femboi-firewall/usr/bin/
 	install -d $(CURDIR)/debian/femboi-firewall/usr/lib/femboi
-	install -m 0644 bin/femboi_xdp.o $(CURDIR)/debian/femboi-firewall/usr/lib/femboi/
+	install -m 0644 linux/bin/femboi_xdp.o $(CURDIR)/debian/femboi-firewall/usr/lib/femboi/
 	install -d $(CURDIR)/debian/femboi-firewall/lib/systemd/system
-	install -m 0644 deploy/femboi-firewall.service \
-		$(CURDIR)/debian/femboi-firewall/lib/systemd/system/
+	# The source installer uses /usr/local/bin; Debian installs into /usr/bin.
+	sed 's|/usr/local/bin/|/usr/bin/|g' deploy/femboi-firewall.service > \
+		$(CURDIR)/debian/femboi-firewall/lib/systemd/system/femboi-firewall.service
+	chmod 0644 $(CURDIR)/debian/femboi-firewall/lib/systemd/system/femboi-firewall.service
 	install -d $(CURDIR)/debian/femboi-firewall/etc/femboi
 	install -m 0644 firewall.conf.example \
 		$(CURDIR)/debian/femboi-firewall/etc/femboi/firewall.conf
